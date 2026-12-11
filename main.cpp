@@ -1,5 +1,10 @@
+#define UNICODE
+#define _UNICODE
 #include <windows.h>
 #include <commctrl.h>
+#include <shellapi.h>
+#include <shlobj.h>
+#include <filesystem>
 #include <string>
 #include <vector>
 #include <fstream>
@@ -26,6 +31,7 @@
 #define IDC_SEARCHEDIT 1007
 #define IDC_SEARCHBUTTON 1008
 #define IDC_CLEARBUTTON 1009          // Кнопка "Очистить все"
+#define IDC_OPENBUTTON 1011
 #define IDC_CLEARSEARCHBUTTON 1010    // Кнопка "Очистить поиск"
 
 #define IDC_NAME_EDIT 101
@@ -97,6 +103,16 @@ bool FileExists(const std::wstring& filename) {
            !(dwAttrib & FILE_ATTRIBUTE_DIRECTORY));
 }
 
+std::wstring FoldCase(std::wstring value) {
+    if (!value.empty()) CharLowerBuffW(value.data(), static_cast<DWORD>(value.size()));
+    return value;
+}
+
+bool IsWebLink(const std::wstring& path) {
+    const auto folded = FoldCase(path);
+    return folded.rfind(L"https://", 0) == 0 || folded.rfind(L"http://", 0) == 0;
+}
+
 // Функция для генерации триграмм из строки
 std::unordered_set<std::wstring> GenerateTrigrams(const std::wstring& str) {
     std::unordered_set<std::wstring> trigrams;
@@ -150,12 +166,16 @@ public:
     }
 
     void updateTrigrams() {
-        nameTrigrams = GenerateTrigrams(name);
-        authorTrigrams = GenerateTrigrams(author);
+        nameTrigrams = GenerateTrigrams(FoldCase(name));
+        authorTrigrams = GenerateTrigrams(FoldCase(author));
     }
 
     bool isValid() const {
-        return !name.empty() && !filePath.empty();
+        return !name.empty() && !filePath.empty() &&
+            name.find_first_of(L";\r\n") == std::wstring::npos &&
+            author.find_first_of(L";\r\n") == std::wstring::npos &&
+            date.find_first_of(L";\r\n") == std::wstring::npos &&
+            filePath.find_first_of(L"\r\n") == std::wstring::npos;
     }
 
     std::wstring getName() const { return name; }
@@ -225,278 +245,195 @@ public:
     }
 };
 
-// Класс хранилища документов
+#include "registry_db.h"
+
 class DocumentStorage {
-private:
+    RegistryDatabase database;
     std::vector<Document> documents;
-    bool isSearchMode;
     std::vector<Document> searchResults;
     std::wstring lastSearchQuery;
+    std::wstring lastError;
+
+    bool commit(std::vector<Document> replacement) {
+        if (!database.replace(replacement)) {
+            lastError = database.error();
+            return false;
+        }
+        documents.swap(replacement);
+        if (isInSearchMode()) searchDocuments(lastSearchQuery);
+        lastError.clear();
+        return true;
+    }
+
+    size_t storageIndex(size_t index) const {
+        if (!isInSearchMode()) return index;
+        if (index >= searchResults.size()) return documents.size();
+        return std::find(documents.begin(), documents.end(), searchResults[index]) - documents.begin();
+    }
 
 public:
-    DocumentStorage() : isSearchMode(false), lastSearchQuery(L"") {}
+    bool openDatabase(const std::wstring& path) {
+        if (database.open(path, documents)) return true;
+        lastError = database.error();
+        return false;
+    }
 
-    void addDocument(const Document& doc) {
-        if (doc.isValid()) {
-            // Проверяем дубликаты
-            if (std::find(documents.begin(), documents.end(), doc) == documents.end()) {
-                documents.push_back(doc);
-            }
+    const std::wstring& error() const { return lastError; }
+
+    bool addDocument(const Document& doc) {
+        lastError = L"Карточка недействительна или уже есть в реестре.";
+        if (!doc.isValid() || std::find(documents.begin(), documents.end(), doc) != documents.end()) {
+            return false;
         }
+        auto replacement = documents;
+        replacement.push_back(doc);
+        return commit(std::move(replacement));
     }
 
     bool editDocument(size_t index, const Document& doc) {
-        if (index < documents.size() && doc.isValid()) {
-            documents[index] = doc;
-            return true;
-        }
-        return false;
+        lastError = L"Карточка недействительна или уже есть в реестре.";
+        index = storageIndex(index);
+        if (index >= documents.size() || !doc.isValid()) return false;
+        const auto duplicate = std::find(documents.begin(), documents.end(), doc);
+        if (duplicate != documents.end() && duplicate != documents.begin() + index) return false;
+        auto replacement = documents;
+        replacement[index] = doc;
+        return commit(std::move(replacement));
     }
 
     bool deleteDocument(size_t index) {
-        if (isSearchMode) {
-            // Удаляем из результатов поиска и из основного хранилища
-            if (index < searchResults.size()) {
-                Document docToDelete = searchResults[index];
-                // Находим и удаляем из основного списка
-                auto it = std::find(documents.begin(), documents.end(), docToDelete);
-                if (it != documents.end()) {
-                    documents.erase(it);
-                }
-                // Обновляем результаты поиска
-                searchDocuments(lastSearchQuery);
-                return true;
-            }
-        } else {
-            if (index < documents.size()) {
-                documents.erase(documents.begin() + index);
-                return true;
-            }
-        }
-        return false;
+        lastError = L"Карточка не найдена.";
+        index = storageIndex(index);
+        if (index >= documents.size()) return false;
+        auto replacement = documents;
+        replacement.erase(replacement.begin() + index);
+        return commit(std::move(replacement));
     }
 
-    void searchDocuments(const std::wstring& keyword) {
-        lastSearchQuery = keyword;
+    bool clearAllDocuments() {
+        if (!commit({})) return false;
+        clearSearch();
+        return true;
+    }
+
+    void searchDocuments(std::wstring keyword) {
+        lastSearchQuery = TrimWString(keyword);
         searchResults.clear();
+        if (lastSearchQuery.empty()) return;
 
-        if (keyword.empty()) {
-            isSearchMode = false;
-            return;
-        }
-
-        isSearchMode = true;
-
-        // Генерируем триграммы для поискового запроса
-        std::wstring lowerKeyword = keyword;
-        std::transform(lowerKeyword.begin(), lowerKeyword.end(), lowerKeyword.begin(), ::towlower);
-        std::unordered_set<std::wstring> keywordTrigrams = GenerateTrigrams(lowerKeyword);
-
-        const double SIMILARITY_THRESHOLD = 0.3; // 30% сходства
-
+        const auto query = FoldCase(lastSearchQuery);
+        const auto trigrams = GenerateTrigrams(query);
+        std::vector<std::pair<double, const Document*>> matches;
         for (const auto& doc : documents) {
-            // Проверяем по названию
-            std::wstring docName = doc.getName();
-            std::transform(docName.begin(), docName.end(), docName.begin(), ::towlower);
-
-            std::unordered_set<std::wstring> docNameTrigrams = GenerateTrigrams(docName);
-            double nameSimilarity = CalculateSimilarity(keywordTrigrams, docNameTrigrams);
-
-            // Проверяем по автору
-            std::wstring docAuthor = doc.getAuthor();
-            std::transform(docAuthor.begin(), docAuthor.end(), docAuthor.begin(), ::towlower);
-
-            std::unordered_set<std::wstring> docAuthorTrigrams = GenerateTrigrams(docAuthor);
-            double authorSimilarity = CalculateSimilarity(keywordTrigrams, docAuthorTrigrams);
-
-            // Также проверяем обычное вхождение для коротких запросов
-            bool exactMatch = (keyword.length() <= 3 &&
-                              (docName.find(lowerKeyword) != std::wstring::npos ||
-                               docAuthor.find(lowerKeyword) != std::wstring::npos));
-
-            // Также проверяем по дате и пути
-            std::wstring docDate = doc.getDate();
-            std::transform(docDate.begin(), docDate.end(), docDate.begin(), ::towlower);
-
-            std::wstring docPath = doc.getFilePath();
-            std::transform(docPath.begin(), docPath.end(), docPath.begin(), ::towlower);
-
-            // Добавляем в результаты, если превышен порог или есть точное совпадение
-            if (nameSimilarity >= SIMILARITY_THRESHOLD ||
-                authorSimilarity >= SIMILARITY_THRESHOLD ||
-                exactMatch ||
-                docName.find(lowerKeyword) != std::wstring::npos ||
-                docAuthor.find(lowerKeyword) != std::wstring::npos ||
-                docDate.find(lowerKeyword) != std::wstring::npos ||
-                docPath.find(lowerKeyword) != std::wstring::npos) {
-                searchResults.push_back(doc);
-            }
+            const auto name = FoldCase(doc.getName());
+            const auto author = FoldCase(doc.getAuthor());
+            const double similarity = std::max(
+                CalculateSimilarity(trigrams, doc.getNameTrigrams()),
+                CalculateSimilarity(trigrams, doc.getAuthorTrigrams()));
+            if (name == query) matches.emplace_back(4, &doc);
+            else if (name.find(query) != std::wstring::npos) matches.emplace_back(3, &doc);
+            else if (author.find(query) != std::wstring::npos) matches.emplace_back(2, &doc);
+            else if (FoldCase(doc.getDate()).find(query) != std::wstring::npos ||
+                     FoldCase(doc.getFilePath()).find(query) != std::wstring::npos)
+                matches.emplace_back(1, &doc);
+            else if (similarity >= 0.3) matches.emplace_back(similarity, &doc);
         }
+
+        std::stable_sort(matches.begin(), matches.end(),
+            [](const auto& a, const auto& b) { return a.first > b.first; });
+        for (const auto& match : matches) searchResults.push_back(*match.second);
     }
 
     void clearSearch() {
-        isSearchMode = false;
         searchResults.clear();
-        lastSearchQuery = L"";
-    }
-
-    void clearAllDocuments() {
-        documents.clear();
-        clearSearch();
+        lastSearchQuery.clear();
     }
 
     const std::vector<Document>& getCurrentDocuments() const {
-        return isSearchMode ? searchResults : documents;
+        return isInSearchMode() ? searchResults : documents;
     }
 
     Document getDocument(size_t index) const {
-        const std::vector<Document>& currentDocs = isSearchMode ? searchResults : documents;
-        if (index < currentDocs.size()) {
-            return currentDocs[index];
-        }
-        return Document();
+        const auto& current = getCurrentDocuments();
+        return index < current.size() ? current[index] : Document();
     }
 
     Document getDocumentFromStorage(size_t index) const {
-        if (index < documents.size()) {
-            return documents[index];
-        }
-        return Document();
+        return index < documents.size() ? documents[index] : Document();
     }
 
-    size_t getDocumentCount() const {
-        return isSearchMode ? searchResults.size() : documents.size();
-    }
+    size_t getDocumentCount() const { return getCurrentDocuments().size(); }
+    size_t getTotalDocumentCount() const { return documents.size(); }
+    bool isInSearchMode() const { return !lastSearchQuery.empty(); }
 
-    size_t getTotalDocumentCount() const {
-        return documents.size();
-    }
+    bool saveToFile(const std::wstring& filename) {
+        lastError = L"Не удалось сохранить реестр в выбранный файл.";
+        const std::filesystem::path destination(filename);
+        std::error_code error;
+        const auto folder = std::filesystem::absolute(destination, error).parent_path();
+        if (error) return false;
+        wchar_t temporary[MAX_PATH];
+        if (!GetTempFileNameW(folder.c_str(), L"dcs", 0, temporary)) return false;
 
-    bool isInSearchMode() const {
-        return isSearchMode;
-    }
-
-    std::wstring getLastSearchQuery() const {
-        return lastSearchQuery;
-    }
-
-    bool saveToFile(const std::wstring& filename) const {
-        if (documents.empty()) {
-            return false;
-        }
-
-        std::string filename_str = WStringToString(filename);
-        std::ofstream file(filename_str, std::ios::binary);
-        if (!file.is_open()) {
-            return false;
-        }
-
-        // Пишем UTF-8 BOM
-        unsigned char bom[] = {0xEF, 0xBB, 0xBF};
-        file.write(reinterpret_cast<const char*>(bom), sizeof(bom));
-
-        // Используем set для устранения дубликатов при сохранении
-        std::set<Document> uniqueDocs(documents.begin(), documents.end());
-
-        for (const auto& doc : uniqueDocs) {
-            std::string line = doc.toString();
-            file << line << "\r\n";
-        }
-
+        std::ofstream file(std::filesystem::path(temporary), std::ios::binary);
+        file << "\xEF\xBB\xBF";
+        for (const auto& doc : documents) file << doc.toString() << "\r\n";
         file.close();
+        if (!file || !MoveFileExW(temporary, destination.c_str(),
+                                  MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH)) {
+            DeleteFileW(temporary);
+            return false;
+        }
+        lastError.clear();
         return true;
     }
 
     bool loadFromFile(const std::wstring& filename, bool clearExisting = true) {
-        std::string filename_str = WStringToString(filename);
-        std::ifstream file(filename_str, std::ios::binary);
-        if (!file.is_open()) {
+        lastError = L"Не удалось прочитать файл реестра.";
+        std::ifstream file(std::filesystem::path(filename), std::ios::binary);
+        if (!file) return false;
+
+        std::vector<Document> replacement = clearExisting ? std::vector<Document>{} : documents;
+        std::set<Document> seen(replacement.begin(), replacement.end());
+        std::string line;
+        size_t number = 0;
+        bool hasRecords = false;
+        while (std::getline(file, line)) {
+            ++number;
+            if (number == 1 && line.compare(0, 3, "\xEF\xBB\xBF") == 0) line.erase(0, 3);
+            line = TrimString(line);
+            if (line.empty()) continue;
+            const auto invalid = [&] {
+                lastError = L"Неверная запись UTF-8 в строке " + std::to_wstring(number) + L".";
+                return false;
+            };
+            if (line.find('\0') != std::string::npos ||
+                !MultiByteToWideChar(CP_UTF8, MB_ERR_INVALID_CHARS, line.data(),
+                                     static_cast<int>(line.size()), nullptr, 0)) return invalid();
+
+            Document doc = Document::fromString(line);
+            if (!doc.isValid()) return invalid();
+            hasRecords = true;
+            if (seen.insert(doc).second) replacement.push_back(std::move(doc));
+        }
+        if (file.bad() || !file.eof()) return false;
+        if (!hasRecords) {
+            lastError = L"Файл не содержит карточек документов.";
             return false;
         }
-
-        std::vector<Document> loadedDocuments;
-        if (!clearExisting) {
-            loadedDocuments = documents;
-        }
-
-        file.seekg(0, std::ios::end);
-        std::streamsize fileSize = file.tellg();
-        file.seekg(0, std::ios::beg);
-
-        if (fileSize == 0) {
-            file.close();
-            return true;
-        }
-
-        std::string line;
-        int loadedCount = 0;
-        int errorCount = 0;
-
-        if (fileSize >= 3) {
-            unsigned char bom[3];
-            file.read(reinterpret_cast<char*>(bom), 3);
-            if (!(bom[0] == 0xEF && bom[1] == 0xBB && bom[2] == 0xBF)) {
-                file.seekg(0, std::ios::beg);
-            }
-        }
-
-        while (std::getline(file, line)) {
-            if (!line.empty() && line.back() == '\r') {
-                line.pop_back();
-            }
-
-            if (line.size() >= 3 &&
-                static_cast<unsigned char>(line[0]) == 0xEF &&
-                static_cast<unsigned char>(line[1]) == 0xBB &&
-                static_cast<unsigned char>(line[2]) == 0xBF) {
-                line = line.substr(3);
-            }
-
-            std::string trimmed = TrimString(line);
-            if (trimmed.empty()) {
-                continue;
-            }
-
-            try {
-                Document doc = Document::fromString(trimmed);
-                if (doc.isValid()) {
-                    // Проверяем дубликаты
-                    if (std::find(loadedDocuments.begin(), loadedDocuments.end(), doc) == loadedDocuments.end()) {
-                        loadedDocuments.push_back(doc);
-                        loadedCount++;
-                    }
-                } else {
-                    errorCount++;
-                }
-            } catch (...) {
-                errorCount++;
-                continue;
-            }
-        }
-
-        file.close();
-
-        if (loadedCount > 0) {
-            documents = loadedDocuments;
-            clearSearch(); // Сбрасываем поиск после загрузки
-
-            if (errorCount > 0) {
-                std::wstring message = L"Загружено " + std::to_wstring(loadedCount) +
-                                     L" документов.\n" +
-                                     L"Пропущено " + std::to_wstring(errorCount) +
-                                     L" строк с ошибками.";
-                MessageBoxW(NULL, message.c_str(), L"Загрузка с предупреждениями",
-                           MB_OK | MB_ICONWARNING);
-            }
-            return true;
-        }
-
-        return false;
+        if (!commit(std::move(replacement))) return false;
+        clearSearch();
+        return true;
     }
 };
 
 // Глобальные объекты
 DocumentStorage storage;
+
+void ShowStorageError(HWND owner) {
+    MessageBoxW(owner, storage.error().c_str(), L"Ошибка реестра", MB_OK | MB_ICONERROR);
+}
+
 HWND hListView;
 HWND hSearchEdit;
 HWND hMainWindow = NULL;
@@ -510,7 +447,6 @@ void InitListView(HWND hwndListView);
 void RefreshListView(HWND hwndListView);
 void ShowDocumentDialog(HWND hParent, bool edit, int index);
 bool ValidateDocumentFields(const std::wstring& name, const std::wstring& path);
-std::wstring GetFileSizeString(const std::wstring& filename);
 
 // Инициализация ListView
 void InitListView(HWND hwndListView) {
@@ -589,7 +525,7 @@ bool ValidateDocumentFields(const std::wstring& name, const std::wstring& path) 
         return false;
     }
 
-    if (!FileExists(path)) {
+    if (!IsWebLink(path) && !FileExists(path)) {
         if (MessageBoxW(NULL, L"Указанный файл не существует.\nПродолжить сохранение?",
                        L"Предупреждение", MB_YESNO | MB_ICONWARNING) != IDYES) {
             return false;
@@ -597,47 +533,6 @@ bool ValidateDocumentFields(const std::wstring& name, const std::wstring& path) 
     }
 
     return true;
-}
-
-std::wstring GetFileSizeString(const std::wstring& filename) {
-    if (!FileExists(filename)) {
-        return L"Файл не найден";
-    }
-
-    HANDLE hFile = CreateFileW(filename.c_str(), GENERIC_READ,
-                               FILE_SHARE_READ, NULL, OPEN_EXISTING,
-                               FILE_ATTRIBUTE_NORMAL, NULL);
-
-    if (hFile == INVALID_HANDLE_VALUE) {
-        return L"Ошибка доступа";
-    }
-
-    LARGE_INTEGER fileSize;
-    if (!GetFileSizeEx(hFile, &fileSize)) {
-        CloseHandle(hFile);
-        return L"Ошибка определения размера";
-    }
-
-    CloseHandle(hFile);
-
-    if (fileSize.QuadPart < 1024) {
-        return std::to_wstring(fileSize.QuadPart) + L" байт";
-    } else if (fileSize.QuadPart < 1024 * 1024) {
-        double kb = fileSize.QuadPart / 1024.0;
-        std::wstringstream ws;
-        ws << std::fixed << std::setprecision(2) << kb << L" КБ";
-        return ws.str();
-    } else if (fileSize.QuadPart < 1024 * 1024 * 1024) {
-        double mb = fileSize.QuadPart / (1024.0 * 1024.0);
-        std::wstringstream ws;
-        ws << std::fixed << std::setprecision(2) << mb << L" МБ";
-        return ws.str();
-    } else {
-        double gb = fileSize.QuadPart / (1024.0 * 1024.0 * 1024.0);
-        std::wstringstream ws;
-        ws << std::fixed << std::setprecision(2) << gb << L" ГБ";
-        return ws.str();
-    }
 }
 
 LRESULT CALLBACK DialogProc(HWND hDlg, UINT message, WPARAM wParam, LPARAM lParam) {
@@ -732,30 +627,12 @@ LRESULT CALLBACK DialogProc(HWND hDlg, UINT message, WPARAM wParam, LPARAM lPara
             if (ValidateDocumentFields(name, path)) {
                 Document newDoc(name, author, date, path);
 
-                if (isEditMode && editIndex >= 0) {
-                    // Определяем, нужно ли редактировать по индексу из поиска или основного списка
-                    if (storage.isInSearchMode()) {
-                        // Получаем документ из результатов поиска
-                        Document oldDoc = storage.getDocument(editIndex);
-                        // Находим его позицию в основном списке
-                        const std::vector<Document>& allDocs = storage.getCurrentDocuments();
-                        auto it = std::find(allDocs.begin(), allDocs.end(), oldDoc);
-                        if (it != allDocs.end()) {
-                            size_t realIndex = std::distance(allDocs.begin(), it);
-                            storage.editDocument(realIndex, newDoc);
-                        }
-                    } else {
-                        storage.editDocument(editIndex, newDoc);
-                    }
-                } else {
-                    storage.addDocument(newDoc);
+                const bool saved = isEditMode && editIndex >= 0
+                    ? storage.editDocument(editIndex, newDoc) : storage.addDocument(newDoc);
+                if (!saved) {
+                    ShowStorageError(hDlg);
+                    return 0;
                 }
-
-                // Если был активен поиск, обновляем результаты
-                if (storage.isInSearchMode()) {
-                    storage.searchDocuments(storage.getLastSearchQuery());
-                }
-
                 RefreshListView(hListView);
             } else {
                 return 0;
@@ -831,7 +708,33 @@ void ShowDocumentDialog(HWND hParent, bool edit, int index) {
     UpdateWindow(hDialog);
 }
 
+std::wstring UserDatabasePath() {
+    wchar_t localData[MAX_PATH];
+    if (FAILED(SHGetFolderPathW(nullptr, CSIDL_LOCAL_APPDATA, nullptr, SHGFP_TYPE_CURRENT, localData))) {
+        return L"";
+    }
+    const std::wstring folder = std::wstring(localData) + L"\\DocStorage";
+    if (!CreateDirectoryW(folder.c_str(), nullptr) && GetLastError() != ERROR_ALREADY_EXISTS) {
+        return L"";
+    }
+    return folder + L"\\registry.sqlite3";
+}
+
 int WINAPI WinMain(HINSTANCE hInstance, HINSTANCE hPrevInstance, LPSTR lpCmdLine, int nCmdShow) {
+    int argc = 0;
+    LPWSTR* argv = CommandLineToArgvW(GetCommandLineW(), &argc);
+    std::wstring overridePath;
+    if (argv) {
+        if (argc == 3 && std::wstring(argv[1]) == L"--database") overridePath = argv[2];
+        LocalFree(argv);
+    }
+    const auto path = overridePath.empty() ? UserDatabasePath() : overridePath;
+    if (path.empty() || !storage.openDatabase(path)) {
+        const auto message = L"Не удалось открыть реестр. Проверьте права доступа и закройте другие окна приложения.\n" +
+            storage.error();
+        MessageBoxW(nullptr, message.c_str(), L"Ошибка базы данных", MB_OK | MB_ICONERROR);
+        return 1;
+    }
     INITCOMMONCONTROLSEX icex;
     icex.dwSize = sizeof(INITCOMMONCONTROLSEX);
     icex.dwICC = ICC_LISTVIEW_CLASSES | ICC_WIN95_CLASSES;
@@ -884,6 +787,7 @@ LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) {
 
     switch (msg) {
     case WM_CREATE: {
+        hMainWindow = hwnd;
         HFONT hFont = reinterpret_cast<HFONT>(GetStockObject(DEFAULT_GUI_FONT));
 
         hListView = CreateWindowW(L"SysListView32", L"",
@@ -913,13 +817,13 @@ LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) {
                                        (HMENU)IDC_DELETEBUTTON, NULL, NULL);
         if (hFont) SendMessage(hDeleteBtn, WM_SETFONT, (WPARAM)hFont, TRUE);
 
-        HWND hLoadBtn = CreateWindowW(L"BUTTON", L"Загрузить",
+        HWND hLoadBtn = CreateWindowW(L"BUTTON", L"Импорт",
                                      WS_CHILD | WS_VISIBLE | WS_TABSTOP | BS_PUSHBUTTON,
                                      360, 10, 100, 30, hwnd,
                                      (HMENU)IDC_LOADBUTTON, NULL, NULL);
         if (hFont) SendMessage(hLoadBtn, WM_SETFONT, (WPARAM)hFont, TRUE);
 
-        HWND hSaveBtn = CreateWindowW(L"BUTTON", L"Сохранить",
+        HWND hSaveBtn = CreateWindowW(L"BUTTON", L"Экспорт",
                                      WS_CHILD | WS_VISIBLE | WS_TABSTOP | BS_PUSHBUTTON,
                                      470, 10, 100, 30, hwnd,
                                      (HMENU)IDC_SAVEBUTTON, NULL, NULL);
@@ -930,6 +834,11 @@ LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) {
                                      580, 10, 110, 30, hwnd,
                                      (HMENU)IDC_CLEARBUTTON, NULL, NULL);
         if (hFont) SendMessage(hClearBtn, WM_SETFONT, (WPARAM)hFont, TRUE);
+
+        HWND hOpenBtn = CreateWindowW(L"BUTTON", L"Открыть ссылку",
+            WS_CHILD | WS_VISIBLE | WS_TABSTOP | BS_PUSHBUTTON,
+            700, 10, 125, 30, hwnd, (HMENU)IDC_OPENBUTTON, nullptr, nullptr);
+        SendMessage(hOpenBtn, WM_SETFONT, (WPARAM)hFont, TRUE);
 
         // Второй ряд: поиск
         hSearchLabel = CreateWindowW(L"STATIC", L"Поиск:", WS_CHILD | WS_VISIBLE,
@@ -956,6 +865,12 @@ LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) {
 
         RefreshListView(hListView);
         break;
+    }
+    case WM_GETMINMAXINFO: {
+        auto* limits = reinterpret_cast<MINMAXINFO*>(lParam);
+        limits->ptMinTrackSize.x = 860;
+        limits->ptMinTrackSize.y = 420;
+        return 0;
     }
     case WM_SIZE: {
         int width = LOWORD(lParam);
@@ -996,8 +911,8 @@ LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) {
                                L"Подтверждение", MB_YESNO | MB_ICONQUESTION) == IDYES) {
                     if (storage.deleteDocument(index)) {
                         RefreshListView(hListView);
-                        MessageBoxW(hwnd, L"Документ успешно удален",
-                                   L"Успех", MB_OK | MB_ICONINFORMATION);
+                    } else {
+                        ShowStorageError(hwnd);
                     }
                 }
             } else {
@@ -1005,100 +920,55 @@ LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) {
                            L"Информация", MB_OK | MB_ICONINFORMATION);
             }
         }
-        else if (wmId == IDC_LOADBUTTON) {
-            size_t beforeCount = storage.getTotalDocumentCount();
-            bool mergeData = false;
+        else if (wmId == IDC_LOADBUTTON || wmId == IDC_SAVEBUTTON) {
+            const bool importing = wmId == IDC_LOADBUTTON;
+            wchar_t filename[MAX_PATH] = L"";
+            OPENFILENAMEW dialog = {};
+            dialog.lStructSize = sizeof(dialog);
+            dialog.hwndOwner = hwnd;
+            dialog.lpstrFilter = L"Реестр (*.csv;*.txt)\0*.csv;*.txt\0Все файлы\0*.*\0";
+            dialog.lpstrFile = filename;
+            dialog.nMaxFile = MAX_PATH;
+            dialog.lpstrDefExt = L"csv";
+            dialog.Flags = OFN_PATHMUSTEXIST | OFN_NOCHANGEDIR |
+                (importing ? OFN_FILEMUSTEXIST : OFN_OVERWRITEPROMPT);
+            if (!(importing ? GetOpenFileNameW(&dialog) : GetSaveFileNameW(&dialog))) break;
 
-            if (beforeCount > 0) {
-                int result = MessageBoxW(hwnd,
-                    L"Выберите вариант загрузки:\n\n"
-                    L"Да - добавить к существующим документам\n"
-                    L"Нет - заменить все документы\n"
-                    L"Отмена - отменить загрузку",
-                    L"Загрузка документов",
-                    MB_YESNOCANCEL | MB_ICONQUESTION);
-
-                if (result == IDCANCEL) break;
-                mergeData = (result == IDYES);
-            }
-
-            if (!FileExists(L"documents.txt")) {
-                if (MessageBoxW(hwnd, L"Файл documents.txt не найден.\n"
-                                 L"Создать пустой файл?",
-                               L"Файл не найден",
-                               MB_YESNO | MB_ICONQUESTION) == IDYES) {
-                    std::ofstream file("documents.txt", std::ios::binary);
-                    if (file.is_open()) {
-                        unsigned char bom[] = {0xEF, 0xBB, 0xBF};
-                        file.write(reinterpret_cast<const char*>(bom), sizeof(bom));
-                        file.close();
-                        MessageBoxW(hwnd, L"Создан пустой файл documents.txt",
-                                   L"Информация", MB_OK | MB_ICONINFORMATION);
-                    }
+            if (importing) {
+                bool replacing = false;
+                if (storage.getTotalDocumentCount() > 0) {
+                    const int choice = MessageBoxW(hwnd,
+                        L"Да — добавить карточки без дубликатов.\n"
+                        L"Нет — заменить реестр содержимым файла.\n"
+                        L"Отмена — оставить реестр без изменений.",
+                        L"Импорт реестра", MB_YESNOCANCEL | MB_ICONQUESTION);
+                    if (choice == IDCANCEL) break;
+                    replacing = choice == IDNO;
                 }
-                break;
-            }
-
-            if (storage.loadFromFile(L"documents.txt", !mergeData)) {
-                size_t afterCount = storage.getTotalDocumentCount();
-                RefreshListView(hListView);
-
-                std::wstring message;
-                if (mergeData) {
-                    size_t added = afterCount - beforeCount;
-                    message = L"Добавлено " + std::to_wstring(added) +
-                             L" новых документов\n" +
-                             L"Всего документов: " + std::to_wstring(afterCount);
-                } else {
-                    message = L"Загружено " + std::to_wstring(afterCount) + L" документов";
-                }
-                MessageBoxW(hwnd, message.c_str(),
-                           L"Загрузка завершена", MB_OK | MB_ICONINFORMATION);
-            } else {
-                MessageBoxW(hwnd, L"Ошибка при чтении файла documents.txt\n"
-                             L"Файл может быть поврежден или иметь неверный формат.",
-                           L"Ошибка загрузки", MB_OK | MB_ICONERROR);
-            }
-        }
-        else if (wmId == IDC_SAVEBUTTON) {
-            size_t count = storage.getTotalDocumentCount();
-            if (count == 0) {
-                if (MessageBoxW(hwnd, L"Нет документов для сохранения.\n"
-                                 L"Создать пустой файл?",
-                               L"Предупреждение", MB_YESNO | MB_ICONQUESTION) == IDYES) {
-                    std::ofstream file("documents.txt", std::ios::binary);
-                    if (file.is_open()) {
-                        unsigned char bom[] = {0xEF, 0xBB, 0xBF};
-                        file.write(reinterpret_cast<const char*>(bom), sizeof(bom));
-                        file.close();
-                        MessageBoxW(hwnd, L"Создан пустой файл documents.txt",
-                                   L"Информация", MB_OK | MB_ICONINFORMATION);
-                    }
-                }
-                break;
-            }
-
-            if (FileExists(L"documents.txt")) {
-                std::wstring fileInfo = GetFileSizeString(L"documents.txt");
-                if (MessageBoxW(hwnd, (L"Файл documents.txt уже существует.\n" +
-                                      fileInfo + L"\n" +
-                                      L"Перезаписать файл?").c_str(),
-                               L"Подтверждение",
-                               MB_YESNO | MB_ICONQUESTION) != IDYES) {
+                if (!storage.loadFromFile(filename, replacing)) {
+                    ShowStorageError(hwnd);
                     break;
                 }
+                SetWindowTextW(hSearchEdit, L"");
+                RefreshListView(hListView);
+                const auto message = L"В базе " + std::to_wstring(storage.getTotalDocumentCount()) +
+                    L" карточек.";
+                MessageBoxW(hwnd, message.c_str(), L"Импорт завершён", MB_OK | MB_ICONINFORMATION);
+            } else if (!storage.saveToFile(filename)) {
+                ShowStorageError(hwnd);
             }
-
-            if (storage.saveToFile(L"documents.txt")) {
-                std::wstring message = L"Успешно сохранено " + std::to_wstring(count) +
-                                     L" документов в documents.txt";
-                MessageBoxW(hwnd, message.c_str(),
-                           L"Сохранение завершена", MB_OK | MB_ICONINFORMATION);
-            } else {
-                MessageBoxW(hwnd, L"Ошибка при сохранении в documents.txt\n"
-                             L"Проверьте права доступа к файлу.",
-                           L"Ошибка сохранения", MB_OK | MB_ICONERROR);
+        }
+        else if (wmId == IDC_OPENBUTTON) {
+            const int index = ListView_GetNextItem(hListView, -1, LVNI_SELECTED);
+            if (index >= 0) {
+                const auto url = storage.getDocument(index).getFilePath();
+                if (IsWebLink(url)) {
+                    if (reinterpret_cast<INT_PTR>(ShellExecuteW(hwnd, L"open",
+                            url.c_str(), nullptr, nullptr, SW_SHOWNORMAL)) > 32) break;
+                }
             }
+            MessageBoxW(hwnd, L"Выберите карточку с действующей веб-ссылкой.",
+                        L"Открытие ссылки", MB_OK | MB_ICONINFORMATION);
         }
         else if (wmId == IDC_CLEARBUTTON) {
             size_t count = storage.getTotalDocumentCount();
@@ -1115,7 +985,11 @@ LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) {
             if (MessageBoxW(hwnd, message.c_str(),
                            L"Подтверждение удаления",
                            MB_YESNO | MB_ICONWARNING) == IDYES) {
-                storage.clearAllDocuments();
+                if (!storage.clearAllDocuments()) {
+                    ShowStorageError(hwnd);
+                    break;
+                }
+                SetWindowTextW(hSearchEdit, L"");
                 RefreshListView(hListView);
                 MessageBoxW(hwnd, L"Все документы успешно удалены",
                            L"Очистка завершена", MB_OK | MB_ICONINFORMATION);

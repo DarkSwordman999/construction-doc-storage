@@ -37,8 +37,10 @@
 			<Add library="comctl32" />
 			<Add library="comdlg32" />
 			<Add library="gdi32" />
+			<Add library="shell32" />
 		</Linker>
 		<Unit filename="main.cpp" />
+		<Unit filename="registry_db.h" />
 		<Extensions />
 	</Project>
 </CodeBlocks_project_file>
