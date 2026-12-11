@@ -5,6 +5,8 @@
 #include <shellapi.h>
 #include <shlobj.h>
 #include <filesystem>
+#include <iostream>
+#include <stdexcept>
 #include <string>
 #include <vector>
 #include <fstream>
@@ -720,12 +722,24 @@ std::wstring UserDatabasePath() {
     return folder + L"\\registry.sqlite3";
 }
 
+#include "registry_checks.h"
+
 int WINAPI WinMain(HINSTANCE hInstance, HINSTANCE hPrevInstance, LPSTR lpCmdLine, int nCmdShow) {
     int argc = 0;
     LPWSTR* argv = CommandLineToArgvW(GetCommandLineW(), &argc);
     std::wstring overridePath;
     if (argv) {
         if (argc == 3 && std::wstring(argv[1]) == L"--database") overridePath = argv[2];
+        if (argc >= 2 && std::wstring(argv[1]) == L"--self-test") {
+            if (argc != 4) {
+                LocalFree(argv);
+                return 2;
+            }
+            const std::filesystem::path source = argv[2];
+            const std::filesystem::path scratch = argv[3];
+            LocalFree(argv);
+            return RunRegistryChecks(source, scratch);
+        }
         LocalFree(argv);
     }
     const auto path = overridePath.empty() ? UserDatabasePath() : overridePath;
