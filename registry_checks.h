@@ -24,6 +24,13 @@ int RunRegistryChecks(const std::filesystem::path& source, const std::filesystem
             }
             check(registry.loadFromFile(source.wstring()), "official catalog imports");
             check(registry.getTotalDocumentCount() == 16, "16 FHWA drawings are stored");
+            const Document added(L"Проверка добавления", L"Тест", L"2026-01", L"test.pdf");
+            check(registry.addDocument(added) && registry.getTotalDocumentCount() == 17,
+                  "single document can be added");
+            check(!registry.addDocument(added), "duplicate add is rejected");
+            registry.searchDocuments(L"ПРОВЕРКА ДОБАВЛЕНИЯ");
+            check(registry.getDocumentCount() == 1 && registry.deleteDocument(0) &&
+                  registry.getTotalDocumentCount() == 16, "new document can be found and deleted");
             check(registry.loadFromFile(source.wstring(), false) &&
                   registry.getTotalDocumentCount() == 16, "repeat import adds no duplicates");
 

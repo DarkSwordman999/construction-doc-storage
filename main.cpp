@@ -262,9 +262,18 @@ class DocumentStorage {
             return false;
         }
         documents.swap(replacement);
+        return refreshAfterWrite();
+    }
+
+    bool refreshAfterWrite() {
         if (isInSearchMode()) searchDocuments(lastSearchQuery);
         lastError.clear();
         return true;
+    }
+
+    bool databaseError() {
+        lastError = database.error();
+        return false;
     }
 
     size_t storageIndex(size_t index) const {
@@ -287,9 +296,13 @@ public:
         if (!doc.isValid() || std::find(documents.begin(), documents.end(), doc) != documents.end()) {
             return false;
         }
-        auto replacement = documents;
-        replacement.push_back(doc);
-        return commit(std::move(replacement));
+        Document pending = doc;
+        if (documents.size() == documents.capacity()) {
+            documents.reserve(documents.size() * 2 + 1);
+        }
+        if (!database.insertDocument(pending)) return databaseError();
+        documents.push_back(std::move(pending));
+        return refreshAfterWrite();
     }
 
     bool editDocument(size_t index, const Document& doc) {
@@ -298,18 +311,19 @@ public:
         if (index >= documents.size() || !doc.isValid()) return false;
         const auto duplicate = std::find(documents.begin(), documents.end(), doc);
         if (duplicate != documents.end() && duplicate != documents.begin() + index) return false;
-        auto replacement = documents;
-        replacement[index] = doc;
-        return commit(std::move(replacement));
+        Document pending = doc;
+        if (!database.updateDocument(documents[index], pending)) return databaseError();
+        documents[index] = std::move(pending);
+        return refreshAfterWrite();
     }
 
     bool deleteDocument(size_t index) {
         lastError = L"Карточка не найдена.";
         index = storageIndex(index);
         if (index >= documents.size()) return false;
-        auto replacement = documents;
-        replacement.erase(replacement.begin() + index);
-        return commit(std::move(replacement));
+        if (!database.deleteDocument(documents[index])) return databaseError();
+        documents.erase(documents.begin() + index);
+        return refreshAfterWrite();
     }
 
     bool clearAllDocuments() {

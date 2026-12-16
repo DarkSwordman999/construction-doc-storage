@@ -32,6 +32,8 @@ class RegistryDatabase {
     const char* (*errorMessage)(sqlite3*) =
         symbol<const char*(sqlite3*)>("sqlite3_errmsg");
 
+    int (*changes)(sqlite3*) = symbol<int(sqlite3*)>("sqlite3_changes");
+
     static constexpr int ok = 0;
     static constexpr int row = 100;
     static constexpr int done = 101;
@@ -50,6 +52,27 @@ class RegistryDatabase {
         // SQLITE_TRANSIENT makes SQLite copy the supplied UTF-16 string.
         return bindText(statement, index, value.c_str(), -1,
                         reinterpret_cast<Destructor>(-1)) == ok;
+    }
+
+    bool bindDocument(sqlite3_stmt* statement, const Document& doc, int first = 1) {
+        return bind(statement, first, doc.getName()) &&
+            bind(statement, first + 1, doc.getAuthor()) &&
+            bind(statement, first + 2, doc.getDate()) &&
+            bind(statement, first + 3, doc.getFilePath());
+    }
+
+    bool writeDocument(const char* sql, const Document& doc, const Document* previous = nullptr) {
+        lastError.clear();
+        sqlite3_stmt* statement = nullptr;
+        if (prepare(db, sql, -1, &statement, nullptr) != ok) return fail();
+        const bool written = bindDocument(statement, doc) &&
+            (!previous || bindDocument(statement, *previous, 5)) && step(statement) == done;
+        if (!written) fail();
+        finalize(statement);
+        if (!written) return false;
+        if (changes(db) == 1) return true;
+        lastError = L"Карточка не найдена в базе.";
+        return false;
     }
 
     std::wstring readText(sqlite3_stmt* statement, int index) const {
@@ -71,7 +94,7 @@ public:
 
     bool open(const std::wstring& path, std::vector<Document>& documents) {
         if (!open16 || !close || !exec || !prepare || !step || !reset ||
-            !finalize || !bindText || !column || !errorMessage) {
+            !finalize || !bindText || !column || !errorMessage || !changes) {
             lastError = L"SQLite Windows недоступна.";
             return false;
         }
@@ -109,6 +132,22 @@ public:
         return true;
     }
 
+    bool insertDocument(const Document& doc) {
+        return writeDocument("INSERT INTO documents(name, author, issued, file_path) "
+                             "VALUES(?1, ?2, ?3, ?4);", doc);
+    }
+
+    bool updateDocument(const Document& previous, const Document& doc) {
+        return writeDocument("UPDATE documents SET name=?1, author=?2, issued=?3, file_path=?4 "
+                             "WHERE name=?5 AND author=?6 AND issued=?7 AND file_path=?8;",
+                             doc, &previous);
+    }
+
+    bool deleteDocument(const Document& doc) {
+        return writeDocument("DELETE FROM documents "
+                             "WHERE name=?1 AND author=?2 AND issued=?3 AND file_path=?4;", doc);
+    }
+
     bool replace(const std::vector<Document>& documents) {
         lastError.clear();
         if (!execute("BEGIN IMMEDIATE;")) return false;
@@ -121,8 +160,7 @@ public:
         }
         if (written) {
             for (const auto& doc : documents) {
-                if (!bind(statement, 1, doc.getName()) || !bind(statement, 2, doc.getAuthor()) ||
-                    !bind(statement, 3, doc.getDate()) || !bind(statement, 4, doc.getFilePath()) ||
+                if (!bindDocument(statement, doc) ||
                     step(statement) != done || reset(statement) != ok) {
                     written = fail();
                     break;
