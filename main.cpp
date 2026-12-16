@@ -723,6 +723,7 @@ std::wstring UserDatabasePath() {
 }
 
 #include "registry_checks.h"
+#include "registry_benchmark.h"
 
 int WINAPI WinMain(HINSTANCE hInstance, HINSTANCE hPrevInstance, LPSTR lpCmdLine, int nCmdShow) {
     int argc = 0;
@@ -730,6 +731,11 @@ int WINAPI WinMain(HINSTANCE hInstance, HINSTANCE hPrevInstance, LPSTR lpCmdLine
     std::wstring overridePath;
     if (argv) {
         if (argc == 3 && std::wstring(argv[1]) == L"--database") overridePath = argv[2];
+        if (argc == 3 && std::wstring(argv[1]) == L"--benchmark") {
+            const std::filesystem::path scratch = argv[2];
+            LocalFree(argv);
+            return RunRegistryBenchmark(scratch);
+        }
         if (argc >= 2 && std::wstring(argv[1]) == L"--self-test") {
             if (argc != 4) {
                 LocalFree(argv);

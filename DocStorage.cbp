@@ -42,6 +42,7 @@
 		<Unit filename="main.cpp" />
 		<Unit filename="registry_db.h" />
 		<Unit filename="registry_checks.h" />
+		<Unit filename="registry_benchmark.h" />
 		<Extensions />
 	</Project>
 </CodeBlocks_project_file>
