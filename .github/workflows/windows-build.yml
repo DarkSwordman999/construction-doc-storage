@@ -1,0 +1,32 @@
+name: Windows MinGW build
+on:
+  push:
+    branches: [main]
+    paths:
+      - main.cpp
+      - "registry_*.h"
+      - tools/**
+      - README.md
+      - README.en.md
+      - .github/workflows/windows-build.yml
+  workflow_dispatch: {}
+permissions:
+  contents: read
+jobs:
+  verify:
+    runs-on: windows-2025
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
+      - name: Compile on clean Windows
+        shell: pwsh
+        run: |
+          $g = (Get-Command g++ -CommandType Application).Source
+          $env:PATH = (Split-Path -Parent $g) + ";" + $env:SystemRoot + "\System32;" + $env:SystemRoot
+          foreach ($n in @("CPATH","CPLUS_INCLUDE_PATH","C_INCLUDE_PATH","LIBRARY_PATH","INCLUDE","LIB")) {
+            [Environment]::SetEnvironmentVariable($n,$null,"Process")
+          }
+          & $g --version
+          & $g -std=c++17 -O2 -s -static -mwindows -o DocStorage.exe main.cpp -lcomctl32 -lcomdlg32 -lgdi32 -lshell32
+          if ($LASTEXITCODE -ne 0 -or !(Test-Path DocStorage.exe)) { throw "MinGW build failed" }
+          ./tools/verify.ps1 -Exe ./DocStorage.exe
