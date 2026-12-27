@@ -21,7 +21,8 @@ jobs:
       - name: Compile on clean Windows
         shell: pwsh
         run: |
-          $g = (Get-Command g++ -CommandType Application).Source
+          $g = (Get-Command g++ -CommandType Application | Select-Object -First 1).Source
+          if ((& $g -dumpmachine) -notlike 'x86_64-w64-mingw32*') { throw 'Expected x64 MinGW' }
           $env:PATH = (Split-Path -Parent $g) + ";" + $env:SystemRoot + "\System32;" + $env:SystemRoot
           foreach ($n in @("CPATH","CPLUS_INCLUDE_PATH","C_INCLUDE_PATH","LIBRARY_PATH","INCLUDE","LIB")) {
             [Environment]::SetEnvironmentVariable($n,$null,"Process")
