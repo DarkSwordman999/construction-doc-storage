@@ -123,3 +123,4 @@ A separate local run on 27 December 2026 (10,000 records): import 380.49 ms; reo
 The main application code is [main.cpp](main.cpp); SQLite handling is in [registry_db.h](registry_db.h). The [first-version architecture](docs/design.md) includes requirements, diagrams, and test scenarios.
 
 Author — Vladislav Furaev.
+\n\n**Optional full-text search:** enter fts:Sediment Trap in the search box. Existing typo-tolerant search is unchanged. [Schema versioning, verified archives and 100k/1M benchmarks](docs/design.md).\n
