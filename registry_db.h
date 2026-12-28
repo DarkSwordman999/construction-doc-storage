@@ -38,6 +38,18 @@ class RegistryDatabase {
     static constexpr int row = 100;
     static constexpr int done = 101;
     std::wstring lastError;
+    bool fullTextReady = false;
+    bool fullTextDirty = true;
+
+    bool scalar(const char* sql, std::wstring& value) {
+        sqlite3_stmt* statement = nullptr;
+        if (prepare(db,sql,-1,&statement,nullptr) != ok) return fail();
+        const int result = step(statement);
+        if (result == row) value = readText(statement,0);
+        else fail();
+        finalize(statement);
+        return result == row;
+    }
 
     bool fail() {
         lastError = UTF8ToWString(errorMessage(db));
@@ -70,7 +82,7 @@ class RegistryDatabase {
         if (!written) fail();
         finalize(statement);
         if (!written) return false;
-        if (changes(db) == 1) return true;
+        if (changes(db) == 1) { fullTextDirty = true; return true; }
         lastError = L"Карточка не найдена в базе.";
         return false;
     }
@@ -104,6 +116,18 @@ public:
             return false;
         }
 
+        std::wstring integrity, version;
+        if (!scalar("PRAGMA quick_check(1);", integrity)) return false;
+        if (integrity != L"ok") {
+            lastError = L"SQLite: обнаружено нарушение целостности. Восстановите резервную копию.";
+            return false;
+        }
+        if (!scalar("PRAGMA user_version;", version)) return false;
+        if (version != L"0" && version != L"1") {
+            lastError = L"Версия схемы SQLite не поддерживается этой версией приложения.";
+            return false;
+        }
+
         // The application holds an exclusive lock to prevent stale in-memory
         // registries from overwriting one another in different processes.
         if (!execute("PRAGMA locking_mode=EXCLUSIVE; BEGIN EXCLUSIVE;")) return false;
@@ -111,7 +135,7 @@ public:
                      "id INTEGER PRIMARY KEY, name TEXT NOT NULL CHECK(length(name)>0), "
                      "author TEXT NOT NULL, issued TEXT NOT NULL, "
                      "file_path TEXT NOT NULL CHECK(length(file_path)>0), "
-                     "UNIQUE(name, author, issued, file_path)); COMMIT;")) {
+                     "UNIQUE(name, author, issued, file_path)); PRAGMA user_version=1; COMMIT;")) {
             exec(db, "ROLLBACK;", nullptr, nullptr, nullptr);
             return false;
         }
@@ -148,6 +172,50 @@ public:
                              "WHERE name=?1 AND author=?2 AND issued=?3 AND file_path=?4;", doc);
     }
 
+    // The full-text index is disposable and session-local. Windows SQLite may
+    // support FTS4 rather than FTS5; either way the registry schema stays portable.
+    bool fullTextSearch(const std::wstring& phrase, std::vector<Document>& results) {
+        if (!fullTextReady) {
+            if (!execute("CREATE VIRTUAL TABLE temp.search_docs USING fts5(name,author,issued,file_path,tokenize='unicode61');")) {
+                if (!execute("CREATE VIRTUAL TABLE temp.search_docs USING fts4(name,author,issued,file_path,tokenize=unicode61);"))
+                    return false;
+            }
+            fullTextReady = true;
+        }
+        if (fullTextDirty) {
+            if (!execute("BEGIN; DELETE FROM temp.search_docs; "
+                         "INSERT INTO temp.search_docs(rowid,name,author,issued,file_path) "
+                         "SELECT id,name,author,issued,file_path FROM documents; COMMIT;")) {
+                exec(db,"ROLLBACK;",nullptr,nullptr,nullptr);
+                return false;
+            }
+            fullTextDirty = false;
+        }
+        std::wstring quoted = L"\"";
+        for (auto ch : phrase) {
+            if (ch == L'\"') quoted += L'\"';
+            quoted += ch;
+        }
+        quoted += L'\"';
+        sqlite3_stmt* statement = nullptr;
+        if (prepare(db, "SELECT name,author,issued,file_path FROM temp.search_docs "
+                        "WHERE search_docs MATCH ?1 ORDER BY rowid;",
+                    -1,&statement,nullptr) != ok) return fail();
+        std::vector<Document> loaded;
+        int result = bind(statement,1,quoted) ? step(statement) : -1;
+        while (result == row) {
+            loaded.emplace_back(readText(statement,0),readText(statement,1),
+                                readText(statement,2),readText(statement,3));
+            result = step(statement);
+        }
+        if (result != done) fail();
+        finalize(statement);
+        if (result != done) return false;
+        results.swap(loaded);
+        lastError.clear();
+        return true;
+    }
+
     bool replace(const std::vector<Document>& documents) {
         lastError.clear();
         if (!execute("BEGIN IMMEDIATE;")) return false;
@@ -168,7 +236,7 @@ public:
             }
         }
         if (statement) finalize(statement);
-        if (written && execute("COMMIT;")) return true;
+        if (written && execute("COMMIT;")) { fullTextDirty = true; return true; }
         exec(db, "ROLLBACK;", nullptr, nullptr, nullptr);
         return false;
     }

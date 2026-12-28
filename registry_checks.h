@@ -39,6 +39,17 @@ int RunRegistryChecks(const std::filesystem::path& source, const std::filesystem
                 check(registry.getDocumentCount() > 0 && registry.getDocument(0).getFilePath() == url,
                       "exact, fragment or typo search finds drawing 157-4 first");
             }
+            registry.searchDocuments(L"fts:Sediment Trap");
+            check(registry.getDocumentCount() == 1 && registry.getDocument(0).getFilePath() == url,
+                  "full-text phrase search finds the official drawing");
+            registry.searchDocuments(L"fts:SEDIMANT TRAP");
+            check(registry.getDocumentCount() == 0, "full-text mode does not silently match a typo");
+            const Document ftsItem(L"Уникальный полнотекстовый тест", L"Тест", L"2026-01", L"fts.pdf");
+            check(registry.addDocument(ftsItem), "add after building full-text index");
+            registry.searchDocuments(L"fts:полнотекстовый тест");
+            check(registry.getDocumentCount() == 1 && registry.deleteDocument(0),
+                  "full-text index sees new records and permits deletion");
+            check(registry.getDocumentCount() == 0, "full-text index refreshes after deletion");
             registry.searchDocuments(L"query without any matching document");
             check(registry.getDocumentCount() == 0, "unrelated query gives no results");
             registry.searchDocuments(L"SEDIMANT TRAP");
@@ -67,6 +78,17 @@ int RunRegistryChecks(const std::filesystem::path& source, const std::filesystem
                   "deleted row stays deleted after reopening");
             check(reopened.loadFromFile(exported.wstring()) && reopened.getTotalDocumentCount() == 16,
                   "export can restore the full catalog");
+        }
+        {
+            const auto corrupt = scratch / L"invalid.sqlite3";
+            std::ofstream file(corrupt,std::ios::binary);
+            file << "Not a SQLite database";
+            file.close();
+            DocumentStorage invalid;
+            check(!invalid.openDatabase(corrupt.wstring()), "corrupted SQLite is rejected without replacing the file");
+            std::ifstream verify(corrupt,std::ios::binary);
+            std::string contents((std::istreambuf_iterator<char>(verify)),std::istreambuf_iterator<char>());
+            check(contents == "Not a SQLite database", "corrupt file is left intact for recovery");
         }
         return 0;
     } catch (const std::exception& error) {

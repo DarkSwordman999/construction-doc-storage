@@ -1,7 +1,8 @@
 param(
     [string] $Exe,
     [string] $Catalog,
-    [switch] $Benchmark
+    [switch] $Benchmark,
+    [ValidateRange(2,1000000)] [int] $Rows = 10000
 )
 
 $ErrorActionPreference = 'Stop'
@@ -17,7 +18,7 @@ $stdout = Join-Path $work 'out.log'
 $stderr = Join-Path $work 'err.log'
 $launch = @{
     FilePath = $exePath
-    ArgumentList = if ($Benchmark) { '--benchmark "{0}"' -f $scratch }
+    ArgumentList = if ($Benchmark) { '--benchmark "{0}" {1}' -f $scratch, $Rows }
                    else { '--self-test "{0}" "{1}"' -f $catalogPath, $scratch }
     WindowStyle = 'Hidden'
     PassThru = $true

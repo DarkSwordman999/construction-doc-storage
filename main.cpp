@@ -10,6 +10,7 @@
 #include <string>
 #include <vector>
 #include <fstream>
+#include <iterator>
 #include <sstream>
 #include <codecvt>
 #include <locale>
@@ -337,7 +338,15 @@ public:
         searchResults.clear();
         if (lastSearchQuery.empty()) return;
 
-        const auto query = FoldCase(lastSearchQuery);
+        auto query = FoldCase(lastSearchQuery);
+        const bool fullText = query.rfind(L"fts:",0) == 0;
+        if (fullText) {
+            const auto phrase = TrimWString(lastSearchQuery.substr(4));
+            if (phrase.empty()) return;
+            if (database.fullTextSearch(phrase,searchResults)) return;
+            // Keep the existing search usable on systems without full-text support.
+            query = FoldCase(phrase);
+        }
         const auto trigrams = GenerateTrigrams(query);
         std::vector<std::pair<double, const Document*>> matches;
         for (const auto& doc : documents) {
@@ -745,10 +754,14 @@ int WINAPI WinMain(HINSTANCE hInstance, HINSTANCE hPrevInstance, LPSTR lpCmdLine
     std::wstring overridePath;
     if (argv) {
         if (argc == 3 && std::wstring(argv[1]) == L"--database") overridePath = argv[2];
-        if (argc == 3 && std::wstring(argv[1]) == L"--benchmark") {
+        if ((argc == 3 || argc == 4) && std::wstring(argv[1]) == L"--benchmark") {
             const std::filesystem::path scratch = argv[2];
+            int rows = 10000;
+            if (argc == 4) {
+                try { rows = std::stoi(argv[3]); } catch (...) { LocalFree(argv); return 2; }
+            }
             LocalFree(argv);
-            return RunRegistryBenchmark(scratch);
+            return RunRegistryBenchmark(scratch, rows);
         }
         if (argc >= 2 && std::wstring(argv[1]) == L"--self-test") {
             if (argc != 4) {
@@ -884,6 +897,7 @@ LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) {
                                    65, 460, 200, 25, hwnd,
                                    (HMENU)IDC_SEARCHEDIT, NULL, NULL);
         if (hFont) SendMessage(hSearchEdit, WM_SETFONT, (WPARAM)hFont, TRUE);
+        SendMessageW(hSearchEdit, EM_SETCUEBANNER, FALSE, reinterpret_cast<LPARAM>(L"Текст или fts: фраза"));
 
         HWND hSearchBtn = CreateWindowW(L"BUTTON", L"Найти",
                                        WS_CHILD | WS_VISIBLE | WS_TABSTOP | BS_PUSHBUTTON,
